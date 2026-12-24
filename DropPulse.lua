@@ -51,7 +51,7 @@ divider:SetColorTexture(1, 1, 1, 0.12)
 local itemLeftLines = {}
 local itemRightLines = {}
 
--- Session states: "READY", "RUNNING", "PAUSED", "STOPPED"
+-- Session states: "READY", "RUNNING", "PAUSED", "STOPPED", "INSTANCE"
 local session = {
     state = "READY",
     activeElapsed = 0,
@@ -59,6 +59,7 @@ local session = {
     totalCopper = 0,
     activeMob = nil,
     mobStats = {},
+    instanceOverride = false, -- set true if user manually resumes inside an instance
 }
 
 local engagedGUIDs = {}
@@ -66,12 +67,18 @@ local countedDeadGUIDs = {}
 local lastKilledMobName = nil
 local dbRateMultiplier = 1
 
+-- Secret-value guard (prevents Midnight/16001 instance combat crashes)
+local function IsSecret(val)
+    return val ~= nil and issecretvalue and issecretvalue(val)
+end
+
 local function Trim(s)
-    if not s then return "" end
+    if not s or IsSecret(s) then return "" end
     return (s:gsub("^%s*(.-)%s*$", "%1"))
 end
 
 local function SafeGetItemInfo(item)
+    if not item or IsSecret(item) then return nil end
     if C_Item and C_Item.GetItemInfo then
         return C_Item.GetItemInfo(item)
     elseif GetItemInfo then
@@ -80,6 +87,7 @@ local function SafeGetItemInfo(item)
 end
 
 local function SafeGetItemInfoInstant(item)
+    if not item or IsSecret(item) then return nil end
     if C_Item and C_Item.GetItemInfoInstant then
         return C_Item.GetItemInfoInstant(item)
     elseif GetItemInfoInstant then
@@ -92,7 +100,7 @@ local function SafeGetItemInfoInstant(item)
 end
 
 local function GetNpcIDFromGUID(guid)
-    if not guid then return nil end
+    if not guid or IsSecret(guid) or type(guid) ~= "string" then return nil end
     return tonumber(guid:match("^[^%-]+%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
 end
 
@@ -119,7 +127,7 @@ local function DetectDbRateScale()
 end
 
 local function GetItemValue(itemLinkOrID)
-    if not itemLinkOrID then return 0 end
+    if not itemLinkOrID or IsSecret(itemLinkOrID) then return 0 end
     local itemID = type(itemLinkOrID) == "number" and itemLinkOrID or SafeGetItemInfoInstant(itemLinkOrID)
     if not itemID then return 0 end
 
@@ -196,7 +204,7 @@ local function GetActiveSeconds()
 end
 
 local function EnsureMobSessionStats(mobName)
-    if not mobName then return {} end
+    if not mobName or IsSecret(mobName) then return {} end
     session.mobStats[mobName] = session.mobStats[mobName] or {}
     local watchList = (DropPulseDB and DropPulseDB.mobWatch and DropPulseDB.mobWatch[mobName]) or {}
     for _, displayName in ipairs(watchList) do
@@ -213,7 +221,7 @@ end
 local function GetCurrentTargetOrActiveMob()
     if UnitExists("target") and not UnitIsPlayer("target") then
         local tName = UnitName("target")
-        if tName then
+        if tName and not IsSecret(tName) then
             session.activeMob = tName
         end
     end
@@ -221,12 +229,16 @@ local function GetCurrentTargetOrActiveMob()
 end
 
 local function StartOrResumeSession()
+    local inInstance = IsInInstance()
+    if inInstance then
+        session.instanceOverride = true
+    end
     if session.state == "STOPPED" then
         session.activeElapsed = 0
         session.totalCopper = 0
         session.mobStats = {}
         print("|cff00ff96DropPulse:|r Started new session.")
-    elseif session.state == "PAUSED" then
+    elseif session.state == "PAUSED" or session.state == "INSTANCE" then
         print("|cff00ff96DropPulse:|r Session resumed.")
     elseif session.state == "READY" then
         print("|cff00ff96DropPulse:|r Session timer started manually.")
@@ -254,11 +266,37 @@ local function StopSession()
 end
 
 local function ArmReadySession()
-    session.state = "READY"
     session.activeElapsed = 0
     session.lastResumeTime = 0
     session.totalCopper = 0
     session.mobStats = {}
+    session.instanceOverride = false
+    if IsInInstance() then
+        session.state = "INSTANCE"
+    else
+        session.state = "READY"
+    end
+end
+
+local function CheckInstanceState()
+    local inInstance, instanceType = IsInInstance()
+    if inInstance and not session.instanceOverride then
+        if session.state == "RUNNING" then
+            session.activeElapsed = session.activeElapsed + (GetTime() - session.lastResumeTime)
+        end
+        if session.state ~= "INSTANCE" then
+            session.state = "INSTANCE"
+            engagedGUIDs = {}
+            countedDeadGUIDs = {}
+            print("|cff00ff96DropPulse:|r Auto-paused inside " .. (instanceType or "instance") .. ". Right-click HUD -> Resume to track solo farms.")
+        end
+    elseif not inInstance then
+        session.instanceOverride = false
+        if session.state == "INSTANCE" then
+            session.state = (session.activeElapsed > 0) and "PAUSED" or "READY"
+            print("|cff00ff96DropPulse:|r Returned to open world (" .. session.state .. ").")
+        end
+    end
 end
 
 local function UpdateHUD()
@@ -284,7 +322,9 @@ local function UpdateHUD()
         mobSubLine:SetText("|cffaaaaaaTarget a mob to load list|r")
     end
 
-    if session.state == "READY" then
+    if session.state == "INSTANCE" then
+        statusLine:SetText("|cffb388ff[INSTANCE]|r")
+    elseif session.state == "READY" then
         statusLine:SetText("|cff00ccff[READY]|r")
     elseif session.state == "PAUSED" then
         statusLine:SetText("|cffffaa00[PAUSED]|r")
@@ -319,7 +359,9 @@ local function UpdateHUD()
             itemLeftLines[i]:Show()
             itemRightLines[i]:Show()
         elseif i == 1 and #watchList == 0 then
-            if session.state == "READY" and not mobName then
+            if session.state == "INSTANCE" then
+                itemLeftLines[i]:SetText("|cffaaaaaaPaused in instance (Right-Click -> Resume)|r")
+            elseif session.state == "READY" and not mobName then
                 itemLeftLines[i]:SetText("|cffaaaaaaTimer auto-starts on your first kill|r")
             elseif mobName then
                 itemLeftLines[i]:SetText("|cffaaaaaaType|r |cff00ff96/dp [Item]|r |cffaaaaaato save for this mob|r")
@@ -335,7 +377,7 @@ local function UpdateHUD()
     end
 end
 
--- Right-Click Context Menu (3 compact rows; top button dynamically toggles Pause / Resume)
+-- Right-Click Context Menu
 local menu = CreateFrame("Frame", "DropPulseContextMenu", UIParent)
 menu:SetSize(165, 76)
 menu:SetFrameStrata("DIALOG")
@@ -442,10 +484,13 @@ f:SetScript("OnLeave", function()
 end)
 
 local function CheckUnitKill(unit, fromCombatHit)
-    if not unit or not UnitExists(unit) or UnitIsPlayer(unit) then return end
+    if session.state == "INSTANCE" then return end
+    if not unit or IsSecret(unit) or not UnitExists(unit) or UnitIsPlayer(unit) then return end
+
     local guid = UnitGUID(unit)
     local name = UnitName(unit)
-    if not guid or not name then return end
+    -- Critical Midnight/16001 guard: bail out cleanly if guid or name is a protected Secret Value
+    if not guid or not name or IsSecret(guid) or IsSecret(name) then return end
 
     if not UnitIsDead(unit) and UnitCanAttack("player", unit) then
         if UnitIsTapDenied and UnitIsTapDenied(unit) then
@@ -467,7 +512,11 @@ local function CheckUnitKill(unit, fromCombatHit)
         countedDeadGUIDs[guid] = true
         engagedGUIDs[guid] = nil
         lastKilledMobName = info.name
-        session.activeMob = info.name
+
+        local hasOwnList = DropPulseDB.mobWatch and DropPulseDB.mobWatch[info.name] and #DropPulseDB.mobWatch[info.name] > 0
+        if not session.activeMob or hasOwnList then
+            session.activeMob = info.name
+        end
 
         if session.state == "READY" then
             session.state = "RUNNING"
@@ -498,6 +547,7 @@ f:SetScript("OnUpdate", function(_, elapsed)
 end)
 
 f:RegisterEvent("ADDON_LOADED")
+f:RegisterEvent("PLAYER_ENTERING_WORLD")
 f:RegisterEvent("PLAYER_TARGET_CHANGED")
 f:RegisterEvent("UNIT_HEALTH")
 f:RegisterEvent("UNIT_COMBAT")
@@ -512,12 +562,23 @@ f:SetScript("OnEvent", function(_, event, arg1)
         DropPulseDB.mobs = DropPulseDB.mobs or {}
         DetectDbRateScale()
         ArmReadySession()
+        CheckInstanceState()
         UpdateHUD()
-        print("|cff00ff96DropPulse loaded!|r Status: |cff00ccff[READY]|r (timer auto-starts on your first kill).")
+        print("|cff00ff96DropPulse loaded!|r Status: |cff00ccff[" .. session.state .. "]|r")
+
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        CheckInstanceState()
+        UpdateHUD()
 
     elseif event == "PLAYER_TARGET_CHANGED" then
+        if session.state == "INSTANCE" then return end
         if UnitExists("target") and not UnitIsPlayer("target") then
-            session.activeMob = UnitName("target")
+            local tName = UnitName("target")
+            if tName and not IsSecret(tName) then
+                if session.state == "READY" or session.state == "STOPPED" or not session.activeMob then
+                    session.activeMob = tName
+                end
+            end
         end
         CheckUnitKill("target", false)
         UpdateHUD()
@@ -528,7 +589,7 @@ f:SetScript("OnEvent", function(_, event, arg1)
     elseif event == "UNIT_HEALTH" then
         CheckUnitKill(arg1, false)
 
-    elseif event == "CHAT_MSG_MONEY" and arg1 then
+    elseif event == "CHAT_MSG_MONEY" and arg1 and not IsSecret(arg1) then
         if session.state == "RUNNING" then
             local g = tonumber(arg1:match("(%d+) Gold")) or 0
             local s = tonumber(arg1:match("(%d+) Silver")) or 0
@@ -538,12 +599,15 @@ f:SetScript("OnEvent", function(_, event, arg1)
         end
 
     elseif event == "LOOT_OPENED" then
-        local mobName = (UnitExists("target") and UnitIsDead("target") and UnitName("target")) or lastKilledMobName
+        if session.state == "INSTANCE" then return end
+        local targetName = (UnitExists("target") and UnitIsDead("target") and UnitName("target")) or nil
+        if IsSecret(targetName) then targetName = nil end
+        local mobName = targetName or lastKilledMobName
         local numItems = GetNumLootItems() or 0
 
         for slot = 1, numItems do
             local link = GetLootSlotLink(slot)
-            if link then
+            if link and not IsSecret(link) then
                 local _, _, quantity = GetLootSlotInfo(slot)
                 quantity = (quantity and quantity > 0) and quantity or 1
 
@@ -574,17 +638,21 @@ f:SetScript("OnEvent", function(_, event, arg1)
         UpdateHUD()
 
     elseif event == "UPDATE_MOUSEOVER_UNIT" then
+        if session.state == "INSTANCE" then return end
         CheckUnitKill("mouseover", false)
         if not DropPulseDB or not GameTooltip:IsShown() then return end
         if not UnitExists("mouseover") or UnitIsPlayer("mouseover") then return end
 
         local mobName = UnitName("mouseover")
-        local npcID = GetNpcIDFromGUID(UnitGUID("mouseover"))
-        local mobEntry = mobName and DropPulseDB.mobs[mobName]
+        local guid = UnitGUID("mouseover")
+        if not mobName or IsSecret(mobName) or IsSecret(guid) then return end
+
+        local npcID = GetNpcIDFromGUID(guid)
+        local mobEntry = DropPulseDB.mobs[mobName]
         local totalKills = mobEntry and mobEntry.kills or 0
 
         local watchedLookup = {}
-        local watchList = (mobName and DropPulseDB.mobWatch and DropPulseDB.mobWatch[mobName]) or {}
+        local watchList = (DropPulseDB.mobWatch and DropPulseDB.mobWatch[mobName]) or {}
         for _, wName in ipairs(watchList) do
             watchedLookup[wName:lower()] = wName
         end
@@ -633,7 +701,6 @@ f:SetScript("OnEvent", function(_, event, arg1)
             end
         end
 
-        -- Ensure watched items appear and resolve their itemID/AH price immediately
         for lowerName, displayName in pairs(watchedLookup) do
             local found = false
             for cName in pairs(candidates) do
@@ -741,7 +808,7 @@ SlashCmdList["DROPPULSE"] = function(msg)
     elseif lowerMsg == "reset" then
         ArmReadySession()
         UpdateHUD()
-        print("|cff00ff96DropPulse:|r Counters reset. Timer armed (`[READY]`) for your next kill.")
+        print("|cff00ff96DropPulse:|r Counters reset. Timer armed for your next kill.")
     elseif lowerMsg == "wipe" then
         DropPulseDB = { mobWatch = {}, mobs = {} }
         ArmReadySession()
