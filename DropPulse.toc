@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: DropPulse
+## Notes: Tracks session Gold/Hour, live personal drop rates, and top 3 AH drops in mob tooltips.
+## Author: Azrael
+## Version: 2.2
+## OptionalDeps: Auctionator
+## SavedVariables: DropPulseDB
+
+DropPulse_DB.lua
+DropPulse.lua
